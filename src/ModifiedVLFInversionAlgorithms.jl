@@ -11,6 +11,8 @@ using LongwaveModePropagator
 const LMP = LongwaveModePropagator
 using ProgressMeter
 using Base.Threads
+using Distributed: remotecall_fetch
+using Logging: with_logger, NullLogger
 
 using LMPTools
 
@@ -24,6 +26,8 @@ export gaspari1999_410, lonlatgrid_dists, obs2grid_diamondpill, obs2grid_distanc
 export totalvariation, tikhonov_gradient, l2norm, objective, hubernorm, pseudohubernorm
 export phasediff, circular_phase_stats
 export fieldrange, stack_R, is_phase_field
+export SafeMesh, PolishedMesh, SAFEMESH, safebottom, lmpparams
+export SearchRegion, TiledMesh, avidregions, avidmesh, AVIDMESH, avidrun, waittopheight, pathparams
 
 const RNG = MersenneTwister(1234)
 
@@ -38,6 +42,7 @@ const proj_lock = ReentrantLock()
 esri_102010() = "ESRI:102010"
 
 include("utils.jl")
+include("modesearch.jl")
 include("forwardmodel.jl")
 include("localization_grids.jl")
 

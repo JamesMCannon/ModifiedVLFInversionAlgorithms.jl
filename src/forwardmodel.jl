@@ -13,15 +13,38 @@ end
 """
     pathpts(tx, rx; dist=100e3) → (line, wpts)
 
-Return a `GeodesicLine` and waypoints `wpts` from `tx` to `rx` of path tuple `p`
-with waypoints every `dist` meters along the path.
+Return a `GeodesicLine` and waypoints `wpts` at the starts of `max(1, floor(d/dist))`
+equal-length segments from `tx` to `rx`.
 """
 function pathpts(tx, rx; dist=100e3)
     line = GeodesicLine(tx, rx)
-    wpts = waypoints(line; dist=dist)[1:end-1]
+    n = max(1, floor(Int, line.s13/dist))
+    wpts = waypoints(line; n=n+1)[1:end-1]
 
     return line, wpts
 end
+
+"""
+    segmentmids(line, wpts) → mids
+
+Points along `line` midway between each waypoint in `wpts` and the next; the last segment
+ends at the end of `line`.
+"""
+function segmentmids(line, wpts)
+    mids = similar(wpts)
+    for i in eachindex(wpts)
+        stop = i < lastindex(wpts) ? wpts[i+1].dist : line.s13
+        mids[i] = forward(line, (wpts[i].dist + stop)/2)
+    end
+    return mids
+end
+
+"""
+    bearing(pt) → az
+
+Forward azimuth (°) of the geodesic at `pt`, a point returned by `forward` or `waypoints`.
+"""
+bearing(pt) = mod(pt.baz, 360) - 180
 
 # dB offset converting a Z₀H amplitude referenced to 1 µV/m into a B amplitude
 # referenced to 1 pT:  B [pT] = Z₀H [V/m] / c₀ × 1e12 = Z₀H [µV/m] × 1e6/c₀
@@ -159,15 +182,16 @@ function _collect_observables(output, paths, datatypes; Hunits_pT=true)
 end
 
 """
-    _model_observation(tx, rx; pathstep=100e3) → (input, wpts)
+    _model_observation(tx, rx; pathstep=100e3) → (input, wpts, mids)
 
-Construct the baseline mutable `ExponentialInput` `input` and waypoints `wpts` with
-transmitter `tx` and receiver `rx`.
+Construct the baseline mutable `ExponentialInput` `input`, the segment-start waypoints
+`wpts` and the segment midpoints `mids` with transmitter `tx` and receiver `rx`.
 
 The rest of the `input` should be filled in using [`model_observation`](@ref).
 """
 function _model_observation(tx, rx; pathstep=100e3, fieldcomponent=Fields.H)
-    _, wpts = pathpts(tx, rx; dist=pathstep)
+    line, wpts = pathpts(tx, rx; dist=pathstep)
+    mids = segmentmids(line, wpts)
 
     # Build the ExponentialInput
     input = ExponentialInput()
@@ -189,7 +213,7 @@ function _model_observation(tx, rx; pathstep=100e3, fieldcomponent=Fields.H)
     # NOTE: if changing `output_ranges` step, must also update in `model`!
     input.output_ranges = collect(0:5e3:round(range(tx, rx)+10e3, digits=-4, RoundUp))
     
-    return input, wpts
+    return input, wpts, mids
 end
 
 """
@@ -201,23 +225,21 @@ function model_observation(itp::GeoStatsInterpolant, geox, tx, rx, datetime; pat
     :h in itp.method.varnames && :b in itp.method.varnames ||
         @warn "`:h` and `:b` should be defined in `itp.method`"
 
-    input, wpts = _model_observation(tx, rx; pathstep, fieldcomponent)
+    input, wpts, mids = _model_observation(tx, rx; pathstep, fieldcomponent)
 
-    # Projected wpts
+    # Projected segment midpoints
     trans = lock(proj_lock) do 
         Proj.Transformation(wgs84(), itp.projection)
     end
-    pts = PointSet(trans.(getindex.(wpts, :lon), getindex.(wpts, :lat)))
+    pts = PointSet(trans.(getindex.(mids, :lon), getindex.(mids, :lat)))
 
     problem = EstimationProblem(geox, pts, (:h, :b))
     solution = solve(problem, itp.method)
 
-    geoaz = inverse(tx.longitude, tx.latitude, rx.longitude, rx.latitude).azi
-
     for i in 1:length(wpts)
-        lat, lon, dist = wpts[i].lat, wpts[i].lon, wpts[i].dist
+        lat, lon, dist = mids[i].lat, mids[i].lon, wpts[i].dist
         
-        bfield = igrf(geoaz, lat, lon, year(datetime))
+        bfield = igrf(bearing(mids[i]), lat, lon, year(datetime))
         ground = GROUND[LMPTools.get_groundcode(lat, lon)]
 
         input.segment_ranges[i] = dist
@@ -239,20 +261,18 @@ end
 Build the `ExponentialInput` for a single path from `tx` to `rx` at `datetime`.
 """
 function model_observation(itp::ScatteredInterpolant, hitp, bitp, tx, rx, datetime; pathstep=100e3, fieldcomponent=Fields.H)
-    input, wpts = _model_observation(tx, rx; pathstep, fieldcomponent)
+    input, wpts, mids = _model_observation(tx, rx; pathstep, fieldcomponent)
 
-    # Projected wpts
+    # Projected segment midpoints
     trans = lock(proj_lock) do 
         Proj.Transformation(wgs84(), itp.projection)
     end
-    pts = PointSet(trans.(getindex.(wpts, :lon), getindex.(wpts, :lat)))
-
-    geoaz = inverse(tx.longitude, tx.latitude, rx.longitude, rx.latitude).azi
+    pts = PointSet(trans.(getindex.(mids, :lon), getindex.(mids, :lat)))
 
     for i in 1:length(wpts)
-        lat, lon, dist = wpts[i].lat, wpts[i].lon, wpts[i].dist
+        lat, lon, dist = mids[i].lat, mids[i].lon, wpts[i].dist
         
-        bfield = igrf(geoaz, lat, lon, year(datetime))
+        bfield = igrf(bearing(mids[i]), lat, lon, year(datetime))
         ground = GROUND[LMPTools.get_groundcode(lat, lon)]
 
         input.segment_ranges[i] = dist
@@ -277,14 +297,12 @@ Build the `ExponentialInput` using `hbfcn`, a function of `(lon, lat, datetime)`
 This uses the [`igrf`](@ref) magnetic field and ground code from LMPTools.jl.
 """
 function model_observation(hbfcn, tx, rx, datetime; pathstep=100e3, fieldcomponent=Fields.H)
-    input, wpts = _model_observation(tx, rx; pathstep, fieldcomponent)
-
-    geoaz = inverse(tx.longitude, tx.latitude, rx.longitude, rx.latitude).azi
+    input, wpts, mids = _model_observation(tx, rx; pathstep, fieldcomponent)
 
     for i in 1:length(wpts)
-        lat, lon, dist = wpts[i].lat, wpts[i].lon, wpts[i].dist
+        lat, lon, dist = mids[i].lat, mids[i].lon, wpts[i].dist
         
-        bfield = igrf(geoaz, lat, lon, year(datetime))
+        bfield = igrf(bearing(mids[i]), lat, lon, year(datetime))
         ground = GROUND[LMPTools.get_groundcode(lat, lon)]
 
         h, b = hbfcn(lon, lat, datetime)
@@ -314,7 +332,7 @@ and the second half is ``β``.
 Uses LongwaveModePropagator.jl as the forward model.
 """
 function model(itp::GeoStatsInterpolant, x, paths, datetime;
-    pathstep=100e3, fieldcomponent=Fields.H, obscomponent=Fields.Hy, Hunits_pT=true)
+    pathstep=100e3, fieldcomponent=Fields.H, obscomponent=Fields.Hy, Hunits_pT=true, mesh=AVIDMESH)
 
     npts = length(x) ÷ 2
     hprimes = x[1:npts]
@@ -342,9 +360,8 @@ function model(itp::GeoStatsInterpolant, x, paths, datetime;
     convert_pT = Hunits_pT && obscomponent in H_COMPONENTS
 
    
-    output = LMP.buildrun(batch; params=LMPParams(approxsusceptibility=true, grpfparams=GRPFParams(100000, 3e-5, true)))
-    #TODO: Dynamically set grpfparams tolerance based on hprimes, betas, and frequency to speed up LMP runs without sacrificing accuracy.
-
+    output = avidrun(batch; mesh)
+    
     amps = Vector{Float64}(undef, length(paths))
     phases = similar(amps)
 
@@ -368,7 +385,7 @@ model(itp::GeoStatsInterpolant, x::KeyedArray, paths, datetime; kwargs...) =
     model(itp, [filter(!isnan, x(:h)); filter(!isnan, x(:b))], paths, datetime; kwargs...)
 
 function model(itp::ScatteredInterpolant, x, paths, datetime;
-    pathstep=100e3, fieldcomponent=Fields.H, obscomponent=Fields.Hy, Hunits_pT=true)
+    pathstep=100e3, fieldcomponent=Fields.H, obscomponent=Fields.Hy, Hunits_pT=true, mesh=AVIDMESH)
 
     npts = length(x) ÷ 2
     hprimes = x[1:npts]
@@ -396,7 +413,7 @@ function model(itp::ScatteredInterpolant, x, paths, datetime;
     # pT conversion applies only to magnetic components
     convert_pT = Hunits_pT && obscomponent in H_COMPONENTS
    
-    output = LMP.buildrun(batch; params=LMPParams(approxsusceptibility=true, grpfparams=GRPFParams(100000, 3e-5, true)))
+    output = avidrun(batch; mesh)
     
 
     amps = Vector{Float64}(undef, length(paths))
@@ -426,14 +443,14 @@ model(itp::ScatteredInterpolant, x::KeyedArray, paths, datetime; kwargs...) =
 Use `hbfcn`, a function of `(lon, lat, datetime)`, to compute `(h′, β)` along each 
 vector of (transmitter, receiver) `paths`.
 
-`pathstep` is the segment length in meters along each path.
+Each path is split into `max(1, floor(d/pathstep))` equal-length segments.
 
 LongwaveModePropagator is used as the forward model. 
 
 See also: [`model_observation`](@ref)
 """
 function model(hbfcn::Function, paths, datetime;
-    pathstep=100e3, fieldcomponent=Fields.H, obscomponent=Fields.Hy, Hunits_pT=true)
+    pathstep=100e3, fieldcomponent=Fields.H, obscomponent=Fields.Hy, Hunits_pT=true, mesh=AVIDMESH)
 
     batch = BatchInput{ExponentialInput}()
     batch.name = "estimate"
@@ -454,8 +471,7 @@ function model(hbfcn::Function, paths, datetime;
     # pT conversion applies only to magnetic components
     convert_pT = Hunits_pT && obscomponent in H_COMPONENTS
 
-    output = LMP.buildrun(batch; params=LMPParams(approxsusceptibility=true, grpfparams=GRPFParams(100000, 3e-5, true)))
-    
+    output = avidrun(batch; mesh)
 
     amps = Vector{Float64}(undef, length(paths))
     phases = similar(amps)
@@ -495,7 +511,7 @@ If `x` is a `KeyedArray`, it is transformed to a vector where the first half is
 ``h′`` and the second half is ``β``, matching [`model`](@ref).
 """
 function model_observables(itp::GeoStatsInterpolant, x, paths, datetime;
-    pathstep=100e3, datatypes=(:amp, :phase), Hunits_pT=true)
+    pathstep=100e3, datatypes=(:amp, :phase), Hunits_pT=true, mesh=AVIDMESH)
 
     npts = length(x) ÷ 2
     hprimes = x[1:npts]
@@ -515,7 +531,7 @@ function model_observables(itp::GeoStatsInterpolant, x, paths, datetime;
             pathstep, fieldcomponent=Fields.H)
     end
 
-    output = LMP.buildrun(batch; params=LMPParams(approxsusceptibility=true, grpfparams=GRPFParams(100000, 3e-5, true)))
+    output = avidrun(batch; mesh)
 
     return _collect_observables(output, paths, datatypes; Hunits_pT)
 end
@@ -523,7 +539,7 @@ model_observables(itp::GeoStatsInterpolant, x::KeyedArray, paths, datetime; kwar
     model_observables(itp, [filter(!isnan, x(:h)); filter(!isnan, x(:b))], paths, datetime; kwargs...)
 
 function model_observables(itp::ScatteredInterpolant, x, paths, datetime;
-    pathstep=100e3, datatypes=(:amp, :phase), Hunits_pT=true)
+    pathstep=100e3, datatypes=(:amp, :phase), Hunits_pT=true, mesh=AVIDMESH)
 
     npts = length(x) ÷ 2
     hprimes = x[1:npts]
@@ -544,7 +560,7 @@ function model_observables(itp::ScatteredInterpolant, x, paths, datetime;
             pathstep, fieldcomponent=Fields.H)
     end
 
-    output = LMP.buildrun(batch; params=LMPParams(approxsusceptibility=true, grpfparams=GRPFParams(100000, 3e-5, true)))
+    output = avidrun(batch; mesh)
 
     return _collect_observables(output, paths, datatypes; Hunits_pT)
 end
@@ -552,7 +568,7 @@ model_observables(itp::ScatteredInterpolant, x::KeyedArray, paths, datetime; kwa
     model_observables(itp, [vec(x(:h)); vec(x(:b))], paths, datetime; kwargs...)
 
 function model_observables(hbfcn::Function, paths, datetime;
-    pathstep=100e3, datatypes=(:amp, :phase), Hunits_pT=true)
+    pathstep=100e3, datatypes=(:amp, :phase), Hunits_pT=true, mesh=AVIDMESH)
 
     batch = BatchInput{ExponentialInput}()
     batch.name = "estimate"
@@ -566,7 +582,7 @@ function model_observables(hbfcn::Function, paths, datetime;
             pathstep, fieldcomponent=Fields.H)
     end
 
-    output = LMP.buildrun(batch; params=LMPParams(approxsusceptibility=true, grpfparams=GRPFParams(100000, 3e-5, true)))
+    output = avidrun(batch; mesh)
 
     return _collect_observables(output, paths, datatypes; Hunits_pT)
 end
@@ -592,7 +608,7 @@ frequency.
 
 - `hbfcn(lon, lat, datetime) → h′, β`
 - `nufcn(z, lon, lat) → ν`
-- `bfcn(geoaz, lon, lat, datetime) → BField`
+- `bfcn(az, lon, lat, datetime) → BField`, with `az` the local propagation azimuth (°)
 - `gfcn(lon, lat) → Ground`
 """
 function lonlatmodel(hbfcn, nufcn, bfcn, gfcn, paths, datetime; pathstep=100e3)
@@ -600,13 +616,11 @@ function lonlatmodel(hbfcn, nufcn, bfcn, gfcn, paths, datetime; pathstep=100e3)
     phases = similar(amps)
     for j in eachindex(paths)
         tx, rx = paths[j]
-        _, wpts = pathpts(tx, rx; dist=pathstep)
+        line, wpts = pathpts(tx, rx; dist=pathstep)
+        mids = segmentmids(line, wpts)
 
-        geoaz = inverse(tx.longitude, tx.latitude, rx.longitude, rx.latitude).azi
-
-        bffcn(lon, lat, dt) = bfcn(geoaz, lon, lat, dt)
-        wvg = SegmentedWaveguide([lonlatsegment(wpts[i].lon, wpts[i].lat, wpts[i].dist,
-            datetime, hbfcn, nufcn, bffcn, gfcn) for i in eachindex(wpts)])
+        wvg = SegmentedWaveguide([lonlatsegment(mids[i].lon, mids[i].lat, wpts[i].dist, datetime,
+            hbfcn, nufcn, (lo, la, dt) -> bfcn(bearing(mids[i]), lo, la, dt), gfcn) for i in eachindex(wpts)])
 
         gs = GroundSampler(range(tx, rx), Fields.Hy)
         _, a, p = propagate(wvg, tx, gs)
