@@ -213,19 +213,15 @@ end
 """
     avidregions() → Vector{SearchRegion}
 
-F1r (degrees; adaptive nodes, node cap):
-- L    0–51° × −8…0°, owning Re < 50°, 640                S1   49.9–65° × −6.5…+1°, 1321
-- S2   64–82° × −4…+0.3°, 1298                            G4R2 64–82° × −6…−3.5°, 272
-- T    81–89.9° × −3…+0.3°, 2250                          H84  83.9–84.9° × −1.15…−0.2°, 1000
-- H82  82.3–82.65° × −0.95…−0.65°, 250                    H79  79.2–80.1° × −2.75…−0.75°, 500
-- O    85.8–89.4° × −2.2…+0.2°, 400
-The H boxes cover close root–pole pairs that recur at fixed θ and O those near the tip; H84 reaches
-−0.2° to cover the close pairs near 84.8°, −0.35° that T alone misses. Nothing is searched below
-−8° (Re < 50°), −6.5° (49.9–65°), −6° (64–82°) or −3° (82–89.9°); on validation 8 the roots left
-out there put no path outside tolerance. Known miss: validation 8 S275 NML-CH, a 0.32 dB root
-3e-5 rad from a pole at 84.12°, −0.76° (0.35 dB in Hy).
+L125K200 (degrees; adaptive nodes, node cap):
+- L    0–51° × −13…0°, owning Re < 50°, 1040              K    41.5–50.5° × −7.5…−4.5°, 200
+- S1   49.9–65° × −6.5…+1°, 1321                          S2   64–82° × −4…+0.3°, 1298
+- G4R2 64–82° × −6…−3.5°, 272                             T    81–89.9° × −3…+0.3°, 2250
+- H84  83.9–84.9° × −1.15…−0.2°, 1000                     H82  82.3–82.65° × −0.95…−0.65°, 250
+- H79  79.2–80.1° × −2.75…−0.75°, 500                     O    85.8–89.4° × −2.2…+0.2°, 400
 """
-avidregions() = [SearchRegion((0.0, 51.0), (-8.0, 0.0); owner=(-Inf, 50.0), budget=(640, 20000)),
+avidregions() = [SearchRegion((0.0, 51.0), (-13.0, 0.0); owner=(-Inf, 50.0), budget=(1040, 20000)),
+                 SearchRegion((41.5, 50.5), (-7.5, -4.5); budget=(200, 20000)),
                  SearchRegion((49.9, 65.0), (-6.5, 1.0); budget=(1321, 40000)),
                  SearchRegion((64.0, 82.0), (-4.0, 0.3); budget=(1298, 40000)),
                  SearchRegion((64.0, 82.0), (-6.0, -3.5); budget=(272, 20000)),
@@ -238,11 +234,8 @@ avidregions() = [SearchRegion((0.0, 51.0), (-8.0, 0.0); owner=(-Inf, 50.0), budg
 """
     avidmesh(; kw...) → PolishedMesh{TiledMesh}
 
-F1r: [`avidregions`](@ref) in a [`TiledMesh`](@ref), whose fields `kw` overrides, with
-[`PolishedMesh`](@ref) roots. Validated for the AVID paths at 24.8 and 25.2 kHz with equal-length
-50 km segments. On validation 8 (7040 path-scenarios on a
-held-out scenario seed) it met Hy ≤ 0.15 dB and 1.5°, s2 and s3 ≤ 0.019 against a dense truth on
-7039, against 7037 for the fifteen-region reference mesh, at 0.615 of that mesh's search time.
+L125K200: [`avidregions`](@ref) in a [`TiledMesh`](@ref), whose fields `kw` overrides, with
+[`PolishedMesh`](@ref) roots. 
 """
 avidmesh(; kw...) = PolishedMesh(TiledMesh(avidregions(); kw...))
 
